@@ -635,11 +635,3 @@
 .anki-sync-pill--muted {
   color: var(--text-muted);
 }
-
-.anki-sync-status {
-  cursor: pointer;
-}
-
-.anki-sync-status:hover {
-  color: var(--text-accent);
-}

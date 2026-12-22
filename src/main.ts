@@ -102,17 +102,11 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
   private registryReconcilePromise?: Promise<void>;
   private vaultSyncPromise?: Promise<void>;
   private saveChain: Promise<void> = Promise.resolve();
-  private pathFilterSignature = "";  private statusBar?: HTMLElement;
+  private pathFilterSignature = "";
 
   async onload(): Promise<void> {
     await this.loadSettings();
     this.addSettingTab(new AnkiSyncSettingTab(this.app, this));
-    this.statusBar = this.addStatusBarItem();
-    this.statusBar.setText("Anki Sync Pro：就绪");
-    this.statusBar.addClass("mod-clickable", "anki-sync-status");
-    this.statusBar.setAttribute("aria-label", "Anki Sync Pro：点击同步当前笔记");
-    this.statusBar.setAttribute("title", "点击同步当前笔记到 Anki");
-    this.statusBar.addEventListener("click", () => void this.syncActiveFile(true));
     void this.ensureIdIndex();
     this.app.workspace.onLayoutReady(() => {
       void this.reconcileRegistryPaths();
@@ -436,14 +430,11 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
   private async previewActiveFile(): Promise<void> {
     const file = this.app.workspace.getActiveFile();
     if (!file || file.extension !== "md") return;
-    this.setStatus(`预览中：${file.basename}`);
     try {
       const preview = await this.createSyncPreview(file);
       new SyncPreviewModal(this.app, preview).open();
-      this.setStatus("Anki Sync：预览完成");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.setStatus("Anki Sync：预览失败");
       new Notice(`无法生成同步预览：${message}`, 8000);
     }
   }
@@ -611,7 +602,6 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     confirmDelete: boolean
   ): Promise<SyncResult> {
     if (this.isExcluded(file.path)) {
-      this.setStatus("Anki Sync：已由路径筛选排除");
       if (showNotice) new Notice(this.pathFilterMessage(file.path));
       return EMPTY_RESULT();
     }
@@ -620,19 +610,16 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       return EMPTY_RESULT();
     }
     this.syncingFiles.add(file);
-    this.setStatus(`同步中：${file.basename}`);
 
     let assignments: AnkiIdAssignment[] = [];
     try {
       let source = await this.app.vault.read(file);
       if (this.isTemplaterTemplate(source)) {
-        this.setStatus("Anki Sync：Templater 模板，已跳过");
         if (showNotice) new Notice("这是 Templater 模板文件，不会同步到 Anki。");
         return EMPTY_RESULT();
       }
       let config = resolveNoteFileConfig(source, this.settings);
       if (!config.enabled) {
-        this.setStatus("Anki Sync：已由 frontmatter 排除");
         if (showNotice) new Notice("此笔记已设置 anki-sync: false，不会同步。");
         return EMPTY_RESULT();
       }
@@ -779,7 +766,6 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       const preparedCards: PreparedCard[] = [];
       for (let index = 0; index < syncableCards.length; index += 1) {
         const card = syncableCards[index] as ParsedFlashcard;
-        this.setStatus(`准备同步：${file.basename}（${index + 1}/${syncableCards.length}）`);
         preparedCards.push({
           card,
           fields: await this.buildFields(file, card, client),
@@ -923,9 +909,6 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       }
       await this.savePluginData();
 
-      this.setStatus(
-        `Anki Sync：新增 ${result.created}、更新 ${result.updated}、不变 ${result.unchanged}、暂停 ${result.suspended}、待删除 ${result.pending}、删除 ${result.deleted}、Anki删除 ${result.ankiDeleted}`
-      );
       this.lastSyncSummary = `上次同步 ${file.basename}：新增 ${result.created}、更新 ${result.updated}、不变 ${result.unchanged}、暂停 ${result.suspended}、待删除 ${result.pending}、删除 ${result.deleted}、Anki删除 ${result.ankiDeleted}`;
       if (showNotice) {
         new Notice(
@@ -951,7 +934,6 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
           // Keep the original error; the markers can be rewritten next time.
         }
       }
-      this.setStatus("Anki Sync：失败");
       this.lastSyncSummary = `上次同步失败：${message}`;
       if (showNotice) new Notice(`Anki 同步失败：${message}`, 8000);
       console.error("Anki Flashcard Sync", error);
@@ -1481,6 +1463,19 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
   }
 
   private async performVaultSync(): Promise<void> {
+    // Pre-flight: verify AnkiConnect is reachable before touching any files.
+    const probeClient = new AnkiConnectClient(this.settings.ankiConnectUrl);
+    try {
+      await probeClient.invoke<number>("version");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.lastConnectionSummary = `连接失败：${message}`;
+      this.lastSyncSummary = `上次 Vault 同步：失败（${message}）`;
+      new Notice(`Anki 同步失败：${message}`, 10000);
+      return;
+    }
+    this.lastConnectionSummary = "连接成功";
+
     await this.reconcileRegistryPaths();
     const allFiles = this.app.vault.getMarkdownFiles();
     // Apply the active path filter before reading any file contents.
@@ -1494,8 +1489,8 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     let deleted = 0;
     let ankiDeleted = 0;
     let failed = 0;
-    for (const [index, file] of files.entries()) {
-      this.setStatus(`Vault 同步：${index + 1}/${files.length}（${file.basename}）`);
+    let firstFailure = "";
+    for (const file of files) {
       try {
         const result = await this.syncFile(file, false, true);
         created += result.created;
@@ -1505,14 +1500,22 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
         pending += result.pending;
         deleted += result.deleted;
         ankiDeleted += result.ankiDeleted;
-      } catch {
+      } catch (error) {
         failed += 1;
+        if (!firstFailure) {
+          firstFailure = error instanceof Error ? error.message : String(error);
+        }
       }
     }
     const summary = `新增 ${created}、更新 ${updated}、不变 ${unchanged}、暂停 ${suspended}、待删除 ${pending}、删除 ${deleted}、Anki删除 ${ankiDeleted}、失败 ${failed}、跳过 ${excluded}`;
-    new Notice(`Vault 同步完成：${summary}`, 10000);
-    this.setStatus(`Anki Sync：Vault 同步完成：${summary}`);
-    this.lastSyncSummary = `上次 Vault 同步：${summary}`;
+    if (failed > 0) {
+      const detail = firstFailure ? `（${firstFailure}）` : "";
+      this.lastSyncSummary = `上次 Vault 同步：${failed} 个文件失败${detail}`;
+      new Notice(`Vault 同步失败：${failed}/${files.length} 个文件同步失败${detail}`, 10000);
+    } else {
+      this.lastSyncSummary = `上次 Vault 同步：${summary}`;
+      new Notice(`Vault 同步成功：${summary}`, 10000);
+    }
   }
 
   private async handleDeletedFile(path: string): Promise<void> {
@@ -1641,9 +1644,6 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     }
   }
 
-  private setStatus(text: string): void {
-    this.statusBar?.setText(text);
-  }
 }
 
 function escapeHtml(value: string): string {
