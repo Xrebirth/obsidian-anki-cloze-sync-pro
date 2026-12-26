@@ -42,6 +42,8 @@ export interface AnkiNoteInfo {
   modelName: string;
   tags: string[];
   cards: number[];
+  /** Last note modification time, in Unix seconds. */
+  mod?: number;
   fields?: Record<string, AnkiNoteField | string>;
 }
 

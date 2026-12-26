@@ -10,6 +10,8 @@ export interface AnkiSyncSettings {
   ankiDeleteAction: AnkiDeleteAction;
   autoSync: boolean;
   autoSyncDelayMs: number;
+  /** How bidirectional sync resolves edits made on both sides. */
+  bidirectionalConflictPolicy: BidirectionalConflictPolicy;
   syncMedia: boolean;
   /** Path filter mode: at most one of these switches can be enabled. */
   useIgnorePaths: boolean;
@@ -23,6 +25,8 @@ export type RemovedCardAction = "keep" | "suspend" | "delete";
 /** What to do with an Obsidian card after its Anki note was deleted. */
 export type AnkiDeleteAction = "keep" | "delete";
 
+export type BidirectionalConflictPolicy = "skip" | "obsidian" | "anki";
+
 export const DEFAULT_SETTINGS: AnkiSyncSettings = {
   ankiConnectUrl: "http://127.0.0.1:8765",
   deckName: "Obsidian",
@@ -35,12 +39,24 @@ export const DEFAULT_SETTINGS: AnkiSyncSettings = {
   ankiDeleteAction: "keep",
   autoSync: true,
   autoSyncDelayMs: 1500,
+  bidirectionalConflictPolicy: "skip",
   syncMedia: true,
   useIgnorePaths: true,
   useIncludePaths: false,
   ignorePaths: [],
   includePaths: []
 };
+
+export type SyncDirection = "one-way" | "bidirectional";
+
+export interface SyncProgressSnapshot {
+  active: boolean;
+  direction: SyncDirection;
+  stage: string;
+  currentFile: string;
+  completed: number;
+  total: number;
+}
 
 export interface NoteFileConfig {
   enabled: boolean;
@@ -62,6 +78,10 @@ export interface FileSyncRegistryEntry {
   tags?: string[];
   /** Content signature per Anki note id, used to keep IDs aligned by content. */
   noteHashes?: Record<string, string>;
+  /** Last synced Anki field signatures, used for three-way bidirectional sync. */
+  ankiHashes?: Record<string, string>;
+  /** Last synced Anki modification timestamps (Unix seconds). */
+  ankiModified?: Record<string, number>;
 }
 
 export type FileSyncRegistry = Record<string, FileSyncRegistryEntry>;
@@ -168,7 +188,21 @@ export interface SyncResult {
   ankiDeleted: number;
   unchanged: number;
   duplicates: number;
+  /** Cards updated in Obsidian from Anki during bidirectional sync. */
+  pulled: number;
+  /** Cards left untouched because both sides changed. */
+  conflicts: number;
   total: number;
+}
+
+export interface PullSyncResult {
+  updated: number;
+  unchanged: number;
+  conflicts: number;
+  missing: number;
+  total: number;
+  /** Unresolved conflicts must not be overwritten by the following push. */
+  conflictNoteIds: number[];
 }
 
 export interface SyncDiagnostic {

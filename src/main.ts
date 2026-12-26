@@ -4,9 +4,20 @@ import {
   Notice,
   Plugin,
   TFile,
+  htmlToMarkdown,
   sanitizeHTMLToDom
 } from "obsidian";
 import { AnkiConnectClient, type AnkiNoteInfo } from "./anki-connect";
+import {
+  EMPTY_PULL_RESULT,
+  ankiFieldsContentSignature,
+  ankiNoteContentSignature,
+  applyPulledCardUpdates,
+  decideCardSync,
+  isValidPulledCardMarkdown,
+  unresolvedConflictNoteIds,
+  type PulledCardUpdate
+} from "./bidirectional";
 import {
   collectMarkdownSyncIds,
   diagnoseMarkdown,
@@ -23,7 +34,12 @@ import {
 import { protectLatexForAnki } from "./latex";
 import { openImageOcclusionCreator } from "./image-occlusion";
 import { extractEmbeddedLinks, rewriteEmbeddedMediaForAnki } from "./media";
-import { confirmDestructiveAction, SyncPreviewModal } from "./modals";
+import {
+  chooseConflictResolutions,
+  confirmDestructiveAction,
+  SyncPreviewModal,
+  type ConflictResolutionItem
+} from "./modals";
 import {
   applyAnkiIdMarkers,
   cardContentSignature,
@@ -35,10 +51,15 @@ import {
 } from "./parser";
 import { AnkiSyncSettingTab } from "./settings";
 import {
+  ANKI_SYNC_SIDEBAR_VIEW_TYPE,
+  AnkiSyncSidebarView
+} from "./sidebar-view";
+import {
   classifyNoteOwnership,
   findStaleNoteIds,
   legacyFileIdTag,
   legacyPathTag,
+  noteFieldValue,
   noteMatchesFields,
   noteSourceLinks,
   obsoletePluginTags,
@@ -55,9 +76,11 @@ import {
   type ParsedClozeCard,
   type ParsedFlashcard,
   type ParsedImageOcclusionCard,
+  type PullSyncResult,
   type StoredPluginData,
   type SyncDiagnostic,
   type SyncPreview,
+  type SyncProgressSnapshot,
   type SyncResult
 } from "./types";
 
@@ -70,6 +93,8 @@ const EMPTY_RESULT = (): SyncResult => ({
   ankiDeleted: 0,
   unchanged: 0,
   duplicates: 0,
+  pulled: 0,
+  conflicts: 0,
   total: 0
 });
 
@@ -84,6 +109,16 @@ interface LegacyRegistryEntry extends FileSyncRegistryEntry {
   managedTags?: string[];
 }
 
+interface SyncFileOptions {
+  /** Conflicted notes retained in the registry but excluded from the push. */
+  skipNoteIds?: ReadonlySet<number>;
+}
+
+interface InteractiveConflictResult {
+  pulled: number;
+  unresolvedNoteIds: number[];
+}
+
 export default class AnkiFlashcardSyncPlugin extends Plugin {
   settings: AnkiSyncSettings = DEFAULT_SETTINGS;
   lastSyncSummary = "尚未同步";
@@ -95,6 +130,8 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
   private readonly syncingFiles = new Set<TFile>();
   private readonly pendingSyncFiles = new Set<TFile>();
   private readonly deletedDuringSync = new Map<TFile, string>();
+  /** Unresolved conflicts stay protected from later automatic one-way pushes. */
+  private readonly unresolvedConflicts = new Map<string, Set<number>>();
   private readonly idsByPath = new Map<string, MarkdownSyncIds>();
   private readonly pendingIdRefreshes = new Map<string, Promise<void>>();
   private readonly infrastructurePromises = new Map<string, Promise<void>>();
@@ -103,17 +140,41 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
   private vaultSyncPromise?: Promise<void>;
   private saveChain: Promise<void> = Promise.resolve();
   private pathFilterSignature = "";
+  private statusBarItem?: HTMLElement;
+  private syncProgress: SyncProgressSnapshot = {
+    active: false,
+    direction: "bidirectional",
+    stage: "就绪",
+    currentFile: "",
+    completed: 0,
+    total: 0
+  };
+  private readonly progressListeners = new Set<() => void>();
 
   async onload(): Promise<void> {
     await this.loadSettings();
     this.addSettingTab(new AnkiSyncSettingTab(this.app, this));
+    this.registerView(
+      ANKI_SYNC_SIDEBAR_VIEW_TYPE,
+      (leaf) => new AnkiSyncSidebarView(leaf, this)
+    );
+    this.statusBarItem = this.addStatusBarItem();
+    this.statusBarItem.addClass("anki-sync-status-bar");
+    this.statusBarItem.addEventListener("click", () => void this.activateSidebar());
+    this.updateSyncProgress({});
     void this.ensureIdIndex();
     this.app.workspace.onLayoutReady(() => {
       void this.reconcileRegistryPaths();
     });
 
-    this.addRibbonIcon("refresh-cw", "同步整个 Vault 到 Anki", () => {
-      void this.syncVault();
+    this.addRibbonIcon("refresh-cw", "打开 Anki 同步面板", () => {
+      void this.activateSidebar();
+    });
+
+    this.addCommand({
+      id: "open-anki-sync-sidebar",
+      name: "打开 Anki 同步侧边栏",
+      callback: () => void this.activateSidebar()
     });
 
     this.addCommand({
@@ -123,6 +184,17 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
         const file = this.app.workspace.getActiveFile();
         if (!file || file.extension !== "md") return false;
         if (!checking) void this.syncActiveFile(true);
+        return true;
+      }
+    });
+
+    this.addCommand({
+      id: "sync-current-note-bidirectional",
+      name: "双向同步当前笔记（Obsidian ⇄ Anki）",
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || file.extension !== "md") return false;
+        if (!checking) void this.syncBidirectionalActiveFile();
         return true;
       }
     });
@@ -148,6 +220,12 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       id: "sync-entire-vault",
       name: "同步整个 Vault 到 Anki",
       callback: () => void this.syncVault()
+    });
+
+    this.addCommand({
+      id: "sync-entire-vault-bidirectional",
+      name: "双向同步整个 Vault（Obsidian ⇄ Anki）",
+      callback: () => void this.syncVault(true)
     });
 
     this.addCommand({
@@ -189,6 +267,7 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
         this.syncTimers.delete(file.path);
         this.pendingSyncFiles.delete(file);
         this.idsByPath.delete(file.path);
+        this.unresolvedConflicts.delete(file.path);
         if (this.syncingFiles.has(file)) {
           this.deletedDuringSync.set(file, file.path);
         } else {
@@ -217,6 +296,11 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
             void this.handleDeletedFile(oldPath);
           }
           return;
+        }
+        const conflicts = this.unresolvedConflicts.get(oldPath);
+        if (conflicts) {
+          this.unresolvedConflicts.delete(oldPath);
+          if (isMarkdown) this.unresolvedConflicts.set(file.path, conflicts);
         }
         const ids = this.idsByPath.get(oldPath);
         if (ids) {
@@ -247,8 +331,53 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
   }
 
   onunload(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(ANKI_SYNC_SIDEBAR_VIEW_TYPE)) {
+      leaf.detach();
+    }
+    this.progressListeners.clear();
     for (const timer of this.syncTimers.values()) window.clearTimeout(timer);
     this.syncTimers.clear();
+  }
+
+  async activateSidebar(): Promise<void> {
+    const existing = this.app.workspace.getLeavesOfType(ANKI_SYNC_SIDEBAR_VIEW_TYPE)[0];
+    if (existing) {
+      this.app.workspace.rightSplit.expand();
+      this.app.workspace.setActiveLeaf(existing, { focus: true });
+      return;
+    }
+    const leaf = this.app.workspace.getRightLeaf(false);
+    if (!leaf) {
+      new Notice("无法打开 Anki 同步侧边栏。");
+      return;
+    }
+    await leaf.setViewState({ type: ANKI_SYNC_SIDEBAR_VIEW_TYPE, active: true });
+    this.app.workspace.rightSplit.expand();
+    this.app.workspace.setActiveLeaf(leaf, { focus: true });
+  }
+
+  getSyncProgress(): SyncProgressSnapshot {
+    return { ...this.syncProgress };
+  }
+
+  subscribeSyncProgress(listener: () => void): () => void {
+    this.progressListeners.add(listener);
+    return () => this.progressListeners.delete(listener);
+  }
+
+  private updateSyncProgress(patch: Partial<SyncProgressSnapshot>): void {
+    this.syncProgress = { ...this.syncProgress, ...patch };
+    const { active, direction, stage, currentFile, completed, total } = this.syncProgress;
+    const count = total > 0 ? ` ${completed}/${total}` : "";
+    const label = active
+      ? `Anki ${direction === "bidirectional" ? "双向" : "单向"} ${stage}${count}`
+      : `Anki ${stage}${count}`;
+    this.statusBarItem?.setText(label);
+    this.statusBarItem?.setAttr(
+      "aria-label",
+      [currentFile, this.lastSyncSummary].filter(Boolean).join("\n")
+    );
+    for (const listener of this.progressListeners) listener();
   }
 
   async loadSettings(): Promise<void> {
@@ -269,6 +398,11 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     this.settings.useIncludePaths = this.settings.useIncludePaths === true;
     this.settings.ankiDeleteAction =
       this.settings.ankiDeleteAction === "delete" ? "delete" : "keep";
+    this.settings.bidirectionalConflictPolicy = ["skip", "obsidian", "anki"].includes(
+      this.settings.bidirectionalConflictPolicy
+    )
+      ? this.settings.bidirectionalConflictPolicy
+      : "skip";
     if (this.settings.useIgnorePaths && this.settings.useIncludePaths) {
       this.settings.useIncludePaths = false;
     }
@@ -292,6 +426,14 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
         noteHashes: {
           ...(existing?.noteHashes ?? {}),
           ...(entry.noteHashes ?? {})
+        },
+        ankiHashes: {
+          ...(existing?.ankiHashes ?? {}),
+          ...(entry.ankiHashes ?? {})
+        },
+        ankiModified: {
+          ...(existing?.ankiModified ?? {}),
+          ...(entry.ankiModified ?? {})
         }
       };
       for (const tag of entry.managedTags ?? []) this.legacyManagedTags.add(tag);
@@ -338,7 +480,9 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
           {
             ...entry,
             noteIds: [...entry.noteIds],
-            noteHashes: entry.noteHashes ? { ...entry.noteHashes } : undefined
+            noteHashes: entry.noteHashes ? { ...entry.noteHashes } : undefined,
+            ankiHashes: entry.ankiHashes ? { ...entry.ankiHashes } : undefined,
+            ankiModified: entry.ankiModified ? { ...entry.ankiModified } : undefined
           }
         ])
       ),
@@ -380,9 +524,34 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     if (previousTimer !== undefined) window.clearTimeout(previousTimer);
     const timer = window.setTimeout(() => {
       this.syncTimers.delete(scheduledPath);
-      void this.syncFile(file, false, false).catch(() => undefined);
+      const skipNoteIds = this.unresolvedConflicts.get(file.path);
+      void this.runAutoSync(file, skipNoteIds);
     }, this.settings.autoSyncDelayMs);
     this.syncTimers.set(scheduledPath, timer);
+  }
+
+  private async runAutoSync(
+    file: TFile,
+    skipNoteIds?: ReadonlySet<number>
+  ): Promise<void> {
+    this.updateSyncProgress({
+      active: true,
+      direction: "one-way",
+      stage: "自动同步",
+      currentFile: file.path,
+      completed: 0,
+      total: 1
+    });
+    let completed = 0;
+    let stage = "完成";
+    try {
+      await this.syncFile(file, false, false, { skipNoteIds });
+      completed = 1;
+    } catch {
+      stage = "失败";
+    } finally {
+      this.updateSyncProgress({ active: false, stage, completed, currentFile: file.path });
+    }
   }
 
   private async refreshIdIndexForFile(file: TFile): Promise<void> {
@@ -407,16 +576,58 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     }
   }
 
-  private async syncActiveFile(showNotice: boolean): Promise<void> {
+  async syncActiveFile(showNotice: boolean): Promise<void> {
     const file = this.app.workspace.getActiveFile();
     if (!file || file.extension !== "md") {
       new Notice("请先打开一个 Markdown 笔记。");
       return;
     }
+    this.updateSyncProgress({
+      active: true,
+      direction: "one-way",
+      stage: "准备",
+      currentFile: file.path,
+      completed: 0,
+      total: 1
+    });
+    let completed = 0;
+    let stage = "完成";
     try {
       await this.syncFile(file, showNotice, true);
+      this.unresolvedConflicts.delete(file.path);
+      completed = 1;
     } catch {
+      stage = "失败";
       // syncFile already reports manual errors.
+    } finally {
+      this.updateSyncProgress({ active: false, stage, completed, currentFile: file.path });
+    }
+  }
+
+  async syncBidirectionalActiveFile(): Promise<void> {
+    const file = this.app.workspace.getActiveFile();
+    if (!file || file.extension !== "md") {
+      new Notice("请先打开一个 Markdown 笔记。");
+      return;
+    }
+    this.updateSyncProgress({
+      active: true,
+      direction: "bidirectional",
+      stage: "准备",
+      currentFile: file.path,
+      completed: 0,
+      total: 1
+    });
+    let completed = 0;
+    let stage = "完成";
+    try {
+      await this.syncBidirectionalFile(file, true, true);
+      completed = 1;
+    } catch {
+      stage = "失败";
+      // syncBidirectionalFile already reports manual errors.
+    } finally {
+      this.updateSyncProgress({ active: false, stage, completed, currentFile: file.path });
     }
   }
 
@@ -596,10 +807,427 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     return base;
   }
 
-  async syncFile(
+  /** Pull Anki-side edits first; the following push handles Obsidian edits. */
+  private async pullAnkiChanges(file: TFile): Promise<PullSyncResult> {
+    this.updateSyncProgress({ stage: "拉取 Anki", currentFile: file.path });
+    const result = EMPTY_PULL_RESULT();
+    if (this.syncingFiles.has(file)) {
+      throw new Error("此笔记已有同步任务正在进行，请稍后重试。");
+    }
+    this.syncingFiles.add(file);
+    try {
+      let source = await this.app.vault.read(file);
+      if (this.isTemplaterTemplate(source)) return result;
+      const config = resolveNoteFileConfig(source, this.settings);
+      if (!config.enabled) return result;
+      const diagnostics = [
+        ...diagnoseMarkdown(source),
+        ...diagnoseFrontmatter(source),
+        ...(await this.getCrossFileDiagnostics(file.path, source))
+      ];
+      const error = diagnostics.find((item) => item.severity === "error");
+      if (error) throw new Error(error.message);
+
+      let document = parseDocument(source);
+      let cards = document.cards.filter((card) => card.deckBlock !== null);
+      const ignoredCards = document.cards.filter((card) => card.deckBlock === null);
+      const previousEntry = this.syncRegistry[file.path];
+      const client = new AnkiConnectClient(this.settings.ankiConnectUrl);
+      let noteInfoById = await this.fetchNoteInfos(client, [
+        ...cards.map((card) => card.ankiId),
+        ...(previousEntry?.noteIds ?? [])
+      ]);
+
+      // Keep positional block markers aligned before using IDs for reverse edits.
+      const signatures = new Map<ParsedFlashcard, string>();
+      for (const card of cards) signatures.set(card, cardContentSignature(card));
+      const originalIds = new Map(cards.map((card) => [card, card.ankiId]));
+      remapCardsByContent(
+        cards,
+        previousEntry?.noteHashes,
+        signatures,
+        new Set(noteInfoById.keys()),
+        new Set(ignoredCards.flatMap((card) => card.ankiId ? [card.ankiId] : []))
+      );
+      const remappedAssignments = cards.flatMap((card) =>
+        card.ankiId !== null && originalIds.get(card) !== card.ankiId
+          ? [{ card, noteId: card.ankiId }]
+          : []
+      );
+      if (remappedAssignments.length > 0) {
+        source = await this.app.vault.process(file, (current) =>
+          applyAnkiIdMarkers(current, remappedAssignments, false).markdown
+        );
+        document = parseDocument(source);
+        cards = document.cards.filter((card) => card.deckBlock !== null);
+        noteInfoById = await this.fetchNoteInfos(client, cards.map((card) => card.ankiId));
+      }
+
+      const registeredNoteIds = new Set(previousEntry?.noteIds ?? []);
+      const linkedCards = cards.filter(
+        (card) => card.ankiId !== null && !card.deletedInAnki
+      );
+      result.total = linkedCards.length;
+      const pendingUpdates: PulledCardUpdate[] = [];
+      const decisions = new Map<number, {
+        card: ParsedFlashcard;
+        note: AnkiNoteInfo;
+        localHash: string;
+        ankiHash: string;
+        decision: ReturnType<typeof decideCardSync>;
+      }>();
+
+      for (const card of linkedCards) {
+        const noteId = card.ankiId as number;
+        const note = noteInfoById.get(noteId);
+        if (!note) {
+          result.missing += 1;
+          continue;
+        }
+        if (this.isForeignNote(note, file, registeredNoteIds)) {
+          throw new Error(
+            `Anki-ID ${noteId} 指向另一份笔记创建的 Anki 卡片；已停止双向同步以避免覆盖。`
+          );
+        }
+
+        const localFields = await this.buildFields(file, card, client);
+        const localHash = cardContentSignature(card);
+        const modelName = this.modelForCard(card);
+        const localAnkiHash = ankiFieldsContentSignature(modelName, card.kind, localFields);
+        const ankiHash = ankiNoteContentSignature(note, card.kind);
+        const key = String(noteId);
+        const decision = decideCardSync({
+          // Generated source links, decks, and tags are Obsidian-controlled
+          // metadata, not reverse-sync content conflicts.
+          fieldsMatch: localAnkiHash === ankiHash,
+          localHash,
+          ankiHash,
+          previousLocalHash: previousEntry?.noteHashes?.[key],
+          previousAnkiHash: previousEntry?.ankiHashes?.[key],
+          previousAnkiModified: previousEntry?.ankiModified?.[key],
+          ankiModified: note.mod,
+          registryUpdatedAt: previousEntry?.updatedAt,
+          conflictPolicy: this.settings.bidirectionalConflictPolicy
+        });
+        decisions.set(noteId, { card, note, localHash, ankiHash, decision });
+
+        if (decision === "unchanged") {
+          result.unchanged += 1;
+        } else if (decision === "conflict") {
+          result.conflicts += 1;
+          result.conflictNoteIds.push(noteId);
+        } else if (decision === "pull") {
+          try {
+            const markdown = this.ankiNoteToMarkdown(card, note, localFields);
+            if (!isValidPulledCardMarkdown(card.kind, markdown)) {
+              throw new Error("Anki 内容无法安全转换回原题型");
+            }
+            pendingUpdates.push({ noteId, markdown });
+          } catch {
+            // Unsupported or invalid reverse content stays conflicted so the
+            // push phase cannot silently erase the Anki-side edit.
+            result.conflicts += 1;
+            result.conflictNoteIds.push(noteId);
+          }
+        }
+      }
+
+      let appliedNoteIds: number[] = [];
+      if (pendingUpdates.length > 0) {
+        source = await this.app.vault.process(file, (current) => {
+          const update = applyPulledCardUpdates(current, pendingUpdates);
+          appliedNoteIds = update.appliedNoteIds;
+          return update.markdown;
+        });
+      }
+      result.updated = appliedNoteIds.length;
+      const applied = new Set(appliedNoteIds);
+      for (const update of pendingUpdates) {
+        if (!applied.has(update.noteId) && !result.conflictNoteIds.includes(update.noteId)) {
+          result.conflicts += 1;
+          result.conflictNoteIds.push(update.noteId);
+        }
+      }
+
+      const updatedDocument = parseDocument(source);
+      const updatedCards = new Map(
+        updatedDocument.cards.flatMap((card) =>
+          card.ankiId !== null ? [[card.ankiId, card] as const] : []
+        )
+      );
+      const nextNoteHashes = { ...(previousEntry?.noteHashes ?? {}) };
+      const nextAnkiHashes = { ...(previousEntry?.ankiHashes ?? {}) };
+      const nextAnkiModified = { ...(previousEntry?.ankiModified ?? {}) };
+      for (const [noteId, state] of decisions) {
+        const key = String(noteId);
+        const shouldStoreLocal = state.decision === "unchanged" ||
+          state.decision === "conflict" ||
+          result.conflictNoteIds.includes(noteId);
+        if (applied.has(noteId)) {
+          const updatedCard = updatedCards.get(noteId);
+          if (updatedCard) nextNoteHashes[key] = cardContentSignature(updatedCard);
+        } else if (shouldStoreLocal) {
+          nextNoteHashes[key] = state.localHash;
+        }
+        // A local-only edit keeps its old local baseline until the push phase;
+        // every inspected remote snapshot is safe to record, including conflicts.
+        nextAnkiHashes[key] = state.ankiHash;
+        if (typeof state.note.mod === "number") nextAnkiModified[key] = state.note.mod;
+      }
+
+      const registryNoteIds = [...new Set([
+        ...(previousEntry?.noteIds ?? []),
+        ...linkedCards.map((card) => card.ankiId as number)
+      ])];
+      if (registryNoteIds.length > 0 || previousEntry) {
+        this.syncRegistry[file.path] = {
+          path: file.path,
+          noteIds: registryNoteIds,
+          updatedAt: Date.now(),
+          deckName: config.deckName,
+          tags: config.tags,
+          noteHashes: nextNoteHashes,
+          ankiHashes: nextAnkiHashes,
+          ankiModified: nextAnkiModified
+        };
+        await this.savePluginData();
+      }
+      this.idsByPath.set(file.path, collectMarkdownSyncIds(source));
+      return result;
+    } finally {
+      this.syncingFiles.delete(file);
+      const deletedPath = this.deletedDuringSync.get(file);
+      if (deletedPath) {
+        this.deletedDuringSync.delete(file);
+        await this.handleDeletedFile(deletedPath);
+      } else if (
+        this.pendingSyncFiles.delete(file) &&
+        this.app.vault.getAbstractFileByPath(file.path) === file
+      ) {
+        this.scheduleSync(file);
+      }
+    }
+  }
+
+  async syncBidirectionalFile(
     file: TFile,
     showNotice: boolean,
     confirmDelete: boolean
+  ): Promise<SyncResult> {
+    if (this.isExcluded(file.path)) {
+      if (showNotice) new Notice(this.pathFilterMessage(file.path));
+      return EMPTY_RESULT();
+    }
+    try {
+      const pulled = await this.pullAnkiChanges(file);
+      let unresolvedNoteIds = pulled.conflictNoteIds;
+      if (unresolvedNoteIds.length > 0) {
+        this.unresolvedConflicts.set(file.path, new Set(unresolvedNoteIds));
+      }
+      let conflictPulls = 0;
+      if (confirmDelete && unresolvedNoteIds.length > 0) {
+        // Keep automatic one-way sync out of the file while the user compares
+        // versions. The immediate push below reads all edits made in the modal.
+        this.syncingFiles.add(file);
+        this.updateSyncProgress({ stage: "等待冲突处理", currentFile: file.path });
+        try {
+          const resolution = await this.resolveConflictsInteractively(file, unresolvedNoteIds);
+          unresolvedNoteIds = resolution.unresolvedNoteIds;
+          conflictPulls = resolution.pulled;
+        } finally {
+          this.syncingFiles.delete(file);
+        }
+      }
+
+      const scheduled = this.syncTimers.get(file.path);
+      if (scheduled !== undefined) window.clearTimeout(scheduled);
+      this.syncTimers.delete(file.path);
+      this.pendingSyncFiles.delete(file);
+      const result = await this.syncFile(file, false, confirmDelete, {
+        skipNoteIds: new Set(unresolvedNoteIds)
+      });
+      result.pulled = pulled.updated + conflictPulls;
+      result.conflicts = unresolvedNoteIds.length;
+      if (unresolvedNoteIds.length > 0) {
+        this.unresolvedConflicts.set(file.path, new Set(unresolvedNoteIds));
+      } else {
+        this.unresolvedConflicts.delete(file.path);
+      }
+      const summary = `新增 ${result.created}、Obsidian→Anki ${result.updated}、Anki→Obsidian ${result.pulled}、不变 ${result.unchanged}、冲突 ${result.conflicts}、暂停 ${result.suspended}、待删除 ${result.pending}、删除 ${result.deleted}、Anki删除 ${result.ankiDeleted}`;
+      this.lastSyncSummary = `上次双向同步 ${file.basename}：${summary}`;
+      if (showNotice) {
+        const conflictHint = result.conflicts > 0
+          ? `；${result.conflicts} 张卡片仍未解决，下次双向同步可继续处理`
+          : "";
+        new Notice(`双向同步完成：${summary}${conflictHint}`, 10000);
+      }
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.lastSyncSummary = `上次双向同步失败：${message}`;
+      if (showNotice) new Notice(`双向同步失败：${message}`, 10000);
+      throw error;
+    }
+  }
+
+  private ankiHtmlToMarkdown(html: string, removeSource = false): string {
+    const fragment = sanitizeHTMLToDom(html);
+    if (removeSource) {
+      for (const source of Array.from(fragment.querySelectorAll(".obsidian-source"))) {
+        source.remove();
+      }
+    }
+    return htmlToMarkdown(fragment).trim();
+  }
+
+  private ankiNoteToMarkdown(
+    card: ParsedFlashcard,
+    note: AnkiNoteInfo,
+    localFields: Record<string, string>
+  ): string {
+    const field = (name: string): string => noteFieldValue(note, name) ?? "";
+    if (card.kind === "cloze") return this.ankiHtmlToMarkdown(field("Text"));
+    if (card.kind === "basic" || card.kind === "plain") {
+      const questionPrefix = card.kind === "basic" ? "QC: " : "Q: ";
+      const answerPrefix = card.kind === "basic" ? "AC: " : "A: ";
+      return `${questionPrefix}${this.ankiHtmlToMarkdown(field("Front"))}\n` +
+        `${answerPrefix}${this.ankiHtmlToMarkdown(field("Back"), true)}`;
+    }
+    if (card.kind === "choice") {
+      const remoteMode = field("Mode");
+      const mode = remoteMode
+        ? remoteMode === "single" ? "S" : "M"
+        : card.mode === "single" ? "S" : "M";
+      const lines = [
+        `Q${mode}: ${this.ankiHtmlToMarkdown(field("Question"))}`
+      ];
+      const options = sanitizeHTMLToDom(field("Options"));
+      for (const option of Array.from(options.querySelectorAll<HTMLElement>(".choice-option"))) {
+        const content = option.querySelector<HTMLElement>(".choice-option-content");
+        if (!content) throw new Error("选择题选项缺少内容");
+        const markdown = htmlToMarkdown(content).trim().replaceAll("\n", "<br>");
+        lines.push(`- [${option.dataset.correct === "true" ? "-" : " "}] ${markdown}`);
+      }
+      const explanation = this.ankiHtmlToMarkdown(field("Explanation"));
+      if (explanation) lines.push(`E: ${explanation}`);
+      return lines.join("\n");
+    }
+
+    if (card.kind !== "image-occlusion") throw new Error("不支持的卡片类型");
+    const localImage = sanitizeHTMLToDom(localFields.Image ?? "").querySelector("img")?.getAttribute("src");
+    const remoteImage = sanitizeHTMLToDom(field("Image")).querySelector("img")?.getAttribute("src");
+    if (!remoteImage) throw new Error("图像遮挡卡片缺少图片");
+    let imageMarkdown = card.imageMarkdown;
+    if (localImage !== remoteImage) {
+      if (!/^https?:\/\//i.test(remoteImage)) {
+        throw new Error("暂不支持从 Anki 导入新的本地遮挡图片");
+      }
+      imageMarkdown = `![](${remoteImage})`;
+    }
+    const lines = [`IO: ${imageMarkdown}`];
+    const masks = sanitizeHTMLToDom(field("Mask"));
+    for (const mask of Array.from(masks.querySelectorAll<HTMLElement>(".image-occlusion-mask"))) {
+      const values = [mask.style.left, mask.style.top, mask.style.width, mask.style.height]
+        .map((value) => Number.parseFloat(value));
+      if (values.some((value) => !Number.isFinite(value))) throw new Error("无效的遮罩样式");
+      lines.push(`<!-- MASK: ${values.map((value) => String(Number(value.toFixed(6)))).join(",")} -->`);
+    }
+    const answer = this.ankiHtmlToMarkdown(field("Answer"));
+    if (answer) lines.push(`A: ${answer}`);
+    return lines.join("\n");
+  }
+
+  private async resolveConflictsInteractively(
+    file: TFile,
+    noteIds: number[]
+  ): Promise<InteractiveConflictResult> {
+    const source = await this.app.vault.read(file);
+    const document = parseDocument(source);
+    const lines = source.split("\n");
+    const client = new AnkiConnectClient(this.settings.ankiConnectUrl);
+    const notes = await this.fetchNoteInfos(client, noteIds);
+    const items: ConflictResolutionItem[] = [];
+
+    for (const noteId of noteIds) {
+      const card = document.cards.find((candidate) =>
+        candidate.deckBlock !== null && candidate.ankiId === noteId
+      );
+      const note = notes.get(noteId);
+      if (!card || !note) continue;
+      const localFields = await this.buildFields(file, card, client);
+      const remoteFields = Object.fromEntries(
+        Object.keys(note.fields ?? {}).map((name) => [name, noteFieldValue(note, name) ?? ""])
+      );
+      let ankiMarkdown = "";
+      let ankiError: string | undefined;
+      try {
+        ankiMarkdown = this.ankiNoteToMarkdown(card, note, localFields);
+        if (!isValidPulledCardMarkdown(card.kind, ankiMarkdown)) {
+          throw new Error("Anki 内容无法安全转换回原题型");
+        }
+      } catch (error) {
+        ankiError = error instanceof Error ? error.message : String(error);
+      }
+      items.push({
+        noteId,
+        kind: card.kind,
+        line: card.startLine + 1,
+        obsidianHtml: this.buildConflictPreviewHtml(file, card, localFields, true),
+        ankiHtml: this.buildConflictPreviewHtml(file, card, remoteFields, false),
+        obsidianMarkdown: lines.slice(card.startLine, card.endLine + 1).join("\n"),
+        ankiMarkdown,
+        ankiError
+      });
+    }
+
+    if (items.length === 0) return { pulled: 0, unresolvedNoteIds: noteIds };
+    const resolutions = await chooseConflictResolutions(this.app, file.path, items);
+    const updates = items.flatMap((item) =>
+      resolutions.get(item.noteId) === "anki" && !item.ankiError
+        ? [{ noteId: item.noteId, markdown: item.ankiMarkdown }]
+        : []
+    );
+    let appliedNoteIds: number[] = [];
+    if (updates.length > 0) {
+      await this.app.vault.process(file, (current) => {
+        const update = applyPulledCardUpdates(current, updates);
+        appliedNoteIds = update.appliedNoteIds;
+        return update.markdown;
+      });
+    }
+    const unresolvedNoteIds = unresolvedConflictNoteIds(
+      noteIds,
+      resolutions,
+      new Set(appliedNoteIds)
+    );
+    return { pulled: appliedNoteIds.length, unresolvedNoteIds };
+  }
+
+  private buildConflictPreviewHtml(
+    file: TFile,
+    card: ParsedFlashcard,
+    fields: Record<string, string>,
+    localImage: boolean
+  ): string {
+    if (card.kind === "image-occlusion") {
+      return this.buildImageOcclusionPreview(file, card, fields, true, localImage);
+    }
+    if (card.kind === "cloze") return fields.Text ?? "";
+    if (card.kind === "choice") return this.buildChoicePreview(fields, true);
+    const preview = createDiv();
+    preview.createDiv({ cls: "anki-sync-conflict-front" })
+      .append(sanitizeHTMLToDom(fields.Front ?? ""));
+    preview.createEl("hr");
+    preview.createDiv({ cls: "anki-sync-conflict-back" })
+      .append(sanitizeHTMLToDom(fields.Back ?? ""));
+    return preview.innerHTML;
+  }
+
+  async syncFile(
+    file: TFile,
+    showNotice: boolean,
+    confirmDelete: boolean,
+    options: SyncFileOptions = {}
   ): Promise<SyncResult> {
     if (this.isExcluded(file.path)) {
       if (showNotice) new Notice(this.pathFilterMessage(file.path));
@@ -610,6 +1238,7 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       return EMPTY_RESULT();
     }
     this.syncingFiles.add(file);
+    this.updateSyncProgress({ stage: "推送 Obsidian", currentFile: file.path });
 
     let assignments: AnkiIdAssignment[] = [];
     try {
@@ -762,7 +1391,15 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
         }
       }
 
-      const syncableCards = cards.filter((card) => !card.deletedInAnki);
+      const skippedCards = cards.filter(
+        (card) =>
+          !card.deletedInAnki &&
+          card.ankiId !== null &&
+          options.skipNoteIds?.has(card.ankiId)
+      );
+      const syncableCards = cards.filter(
+        (card) => !card.deletedInAnki && !skippedCards.includes(card)
+      );
       const preparedCards: PreparedCard[] = [];
       for (let index = 0; index < syncableCards.length; index += 1) {
         const card = syncableCards[index] as ParsedFlashcard;
@@ -775,11 +1412,31 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       }
 
       const result = EMPTY_RESULT();
-      result.total = syncableCards.length;
+      result.total = syncableCards.length + skippedCards.length;
       result.ankiDeleted = ankiDeletedCount;
+      result.conflicts = skippedCards.length;
       const previousNoteIds = new Set(previousEntry?.noteIds ?? []);
       const activeNoteIds = new Set<number>();
       const nextNoteHashes: Record<string, string> = {};
+      const nextAnkiHashes: Record<string, string> = {};
+      const nextAnkiModified: Record<string, number> = {};
+      for (const card of skippedCards) {
+        const noteId = card.ankiId as number;
+        activeNoteIds.add(noteId);
+        nextNoteHashes[String(noteId)] = cardContentSignature(card);
+        const info = noteInfoById.get(noteId);
+        if (info) {
+          nextAnkiHashes[String(noteId)] = ankiNoteContentSignature(info, card.kind);
+          if (typeof info.mod === "number") nextAnkiModified[String(noteId)] = info.mod;
+        } else {
+          const previousHash = previousEntry?.ankiHashes?.[String(noteId)];
+          const previousModified = previousEntry?.ankiModified?.[String(noteId)];
+          if (previousHash) nextAnkiHashes[String(noteId)] = previousHash;
+          if (typeof previousModified === "number") {
+            nextAnkiModified[String(noteId)] = previousModified;
+          }
+        }
+      }
       const deckChanged = previousEntry?.deckName !== config.deckName;
 
       for (const { card, fields, modelName, signature } of preparedCards) {
@@ -806,6 +1463,12 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
           assignments.push({ card, noteId });
           activeNoteIds.add(noteId);
           nextNoteHashes[String(noteId)] = signature;
+          nextAnkiHashes[String(noteId)] = ankiFieldsContentSignature(
+            modelName,
+            card.kind,
+            fields
+          );
+          nextAnkiModified[String(noteId)] = Math.floor(Date.now() / 1000);
           result.created += 1;
           continue;
         }
@@ -823,6 +1486,12 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
           assignments.push({ card, noteId: replacementId });
           activeNoteIds.add(replacementId);
           nextNoteHashes[String(replacementId)] = signature;
+          nextAnkiHashes[String(replacementId)] = ankiFieldsContentSignature(
+            modelName,
+            card.kind,
+            fields
+          );
+          nextAnkiModified[String(replacementId)] = Math.floor(Date.now() / 1000);
           result.updated += 1;
           continue;
         }
@@ -856,6 +1525,12 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
           result.updated += 1;
         }
         nextNoteHashes[String(noteInfo.noteId)] = signature;
+        nextAnkiHashes[String(noteInfo.noteId)] = fieldsMatch
+          ? ankiNoteContentSignature(noteInfo, card.kind)
+          : ankiFieldsContentSignature(modelName, card.kind, fields);
+        nextAnkiModified[String(noteInfo.noteId)] = fieldsMatch
+          ? noteInfo.mod ?? previousEntry?.ankiModified?.[String(noteInfo.noteId)] ?? Math.floor(Date.now() / 1000)
+          : Math.floor(Date.now() / 1000);
         assignments.push({ card, noteId: noteInfo.noteId });
         activeNoteIds.add(noteInfo.noteId);
       }
@@ -891,6 +1566,12 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       for (const noteId of [...pendingNoteIds, ...retainedNoteIds]) {
         const hash = previousHashes[String(noteId)];
         if (hash) nextNoteHashes[String(noteId)] = hash;
+        const ankiHash = previousEntry?.ankiHashes?.[String(noteId)];
+        if (ankiHash) nextAnkiHashes[String(noteId)] = ankiHash;
+        const ankiModified = previousEntry?.ankiModified?.[String(noteId)];
+        if (typeof ankiModified === "number") {
+          nextAnkiModified[String(noteId)] = ankiModified;
+        }
       }
       const registryNoteIds = [
         ...new Set([...activeNoteIds, ...pendingNoteIds, ...retainedNoteIds])
@@ -902,7 +1583,9 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
           updatedAt: Date.now(),
           deckName: config.deckName,
           tags: config.tags,
-          noteHashes: nextNoteHashes
+          noteHashes: nextNoteHashes,
+          ankiHashes: nextAnkiHashes,
+          ankiModified: nextAnkiModified
         };
       } else {
         delete this.syncRegistry[file.path];
@@ -1327,7 +2010,8 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     file: TFile,
     card: ParsedImageOcclusionCard,
     fields: Record<string, string>,
-    revealed: boolean
+    revealed: boolean,
+    resolveLocalImage = true
   ): string {
     const imageFragment = sanitizeHTMLToDom(fields.Image ?? "");
     const embeddedLink = extractEmbeddedLinks(card.imageMarkdown)[0];
@@ -1335,7 +2019,7 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       ? this.app.metadataCache.getFirstLinkpathDest(embeddedLink, file.path)
       : null;
     const image = imageFragment.querySelector("img");
-    if (image && embeddedFile instanceof TFile) {
+    if (resolveLocalImage && image && embeddedFile instanceof TFile) {
       image.setAttribute("src", this.app.vault.getResourcePath(embeddedFile));
     }
     const maskFragment = sanitizeHTMLToDom(fields.Mask ?? "");
@@ -1448,21 +2132,32 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     return `<div class="obsidian-source"><a href="${sourceUrl}">在 Obsidian 打开「${escapeHtml(file.basename)}」</a></div>`;
   }
 
-  async syncVault(): Promise<void> {
+  async syncVault(bidirectional = false): Promise<void> {
     if (this.vaultSyncPromise) {
       new Notice("Vault 同步已在进行中。");
       return this.vaultSyncPromise;
     }
-    const sync = this.performVaultSync();
+    const sync = this.performVaultSync(bidirectional);
     this.vaultSyncPromise = sync;
     try {
       await sync;
+    } catch (error) {
+      this.updateSyncProgress({ active: false, stage: "失败" });
+      throw error;
     } finally {
       if (this.vaultSyncPromise === sync) this.vaultSyncPromise = undefined;
     }
   }
 
-  private async performVaultSync(): Promise<void> {
+  private async performVaultSync(bidirectional: boolean): Promise<void> {
+    this.updateSyncProgress({
+      active: true,
+      direction: bidirectional ? "bidirectional" : "one-way",
+      stage: "连接 Anki",
+      currentFile: "",
+      completed: 0,
+      total: 0
+    });
     // Pre-flight: verify AnkiConnect is reachable before touching any files.
     const probeClient = new AnkiConnectClient(this.settings.ankiConnectUrl);
     try {
@@ -1471,6 +2166,7 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       const message = error instanceof Error ? error.message : String(error);
       this.lastConnectionSummary = `连接失败：${message}`;
       this.lastSyncSummary = `上次 Vault 同步：失败（${message}）`;
+      this.updateSyncProgress({ active: false, stage: "连接失败" });
       new Notice(`Anki 同步失败：${message}`, 10000);
       return;
     }
@@ -1480,6 +2176,7 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     const allFiles = this.app.vault.getMarkdownFiles();
     // Apply the active path filter before reading any file contents.
     const files = allFiles.filter((file) => !this.isExcluded(file.path));
+    this.updateSyncProgress({ total: files.length, stage: "准备", currentFile: "" });
     const excluded = allFiles.length - files.length;
     let created = 0;
     let updated = 0;
@@ -1488,11 +2185,17 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
     let pending = 0;
     let deleted = 0;
     let ankiDeleted = 0;
+    let pulled = 0;
+    let conflicts = 0;
     let failed = 0;
     let firstFailure = "";
-    for (const file of files) {
+    for (const [index, file] of files.entries()) {
+      this.updateSyncProgress({ currentFile: file.path, completed: index, stage: "准备" });
       try {
-        const result = await this.syncFile(file, false, true);
+        const result = bidirectional
+          ? await this.syncBidirectionalFile(file, false, true)
+          : await this.syncFile(file, false, true);
+        if (!bidirectional) this.unresolvedConflicts.delete(file.path);
         created += result.created;
         updated += result.updated;
         unchanged += result.unchanged;
@@ -1500,25 +2203,40 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
         pending += result.pending;
         deleted += result.deleted;
         ankiDeleted += result.ankiDeleted;
+        pulled += result.pulled;
+        conflicts += result.conflicts;
       } catch (error) {
         failed += 1;
         if (!firstFailure) {
           firstFailure = error instanceof Error ? error.message : String(error);
         }
+      } finally {
+        this.updateSyncProgress({ completed: index + 1, currentFile: file.path });
       }
     }
-    const summary = `新增 ${created}、更新 ${updated}、不变 ${unchanged}、暂停 ${suspended}、待删除 ${pending}、删除 ${deleted}、Anki删除 ${ankiDeleted}、失败 ${failed}、跳过 ${excluded}`;
+    const directionSummary = bidirectional
+      ? `Obsidian→Anki ${updated}、Anki→Obsidian ${pulled}、冲突 ${conflicts}`
+      : `更新 ${updated}`;
+    const summary = `新增 ${created}、${directionSummary}、不变 ${unchanged}、暂停 ${suspended}、待删除 ${pending}、删除 ${deleted}、Anki删除 ${ankiDeleted}、失败 ${failed}、跳过 ${excluded}`;
     if (failed > 0) {
       const detail = firstFailure ? `（${firstFailure}）` : "";
-      this.lastSyncSummary = `上次 Vault 同步：${failed} 个文件失败${detail}`;
+      this.lastSyncSummary = `上次 Vault ${bidirectional ? "双向" : ""}同步：${failed} 个文件失败${detail}`;
       new Notice(`Vault 同步失败：${failed}/${files.length} 个文件同步失败${detail}`, 10000);
     } else {
-      this.lastSyncSummary = `上次 Vault 同步：${summary}`;
-      new Notice(`Vault 同步成功：${summary}`, 10000);
+      this.lastSyncSummary = `上次 Vault ${bidirectional ? "双向" : ""}同步：${summary}`;
+      new Notice(`Vault ${bidirectional ? "双向" : ""}同步成功：${summary}`, 10000);
     }
+    this.updateSyncProgress({
+      active: false,
+      stage: failed > 0 ? "部分失败" : "完成",
+      currentFile: "",
+      completed: files.length,
+      total: files.length
+    });
   }
 
   private async handleDeletedFile(path: string): Promise<void> {
+    this.unresolvedConflicts.delete(path);
     const entry = this.syncRegistry[path];
     if (!entry) return;
     if (this.isExcluded(path)) return;

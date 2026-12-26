@@ -71,6 +71,8 @@
 | Multi-line content | Blank lines, images, lists, and code blocks supported inside a block |
 | Precise linking | Uses only the Anki note ID; no plugin tags |
 | Incremental sync | Compares Anki fields; unchanged cards are not rewritten |
+| Bidirectional sync | Pull Anki-side edits into Markdown, then push local edits, with three-way conflict detection and an interactive resolver |
+| Sidebar & progress | Dedicated ribbon/sidebar panel plus live status-bar stages and whole-Vault file counts |
 | Deletion protection | Keep / pause / permanent delete; automatic sync never silently hard-deletes |
 | Anki-side deletion detection | When an Anki note is deleted, keep the card and mark `Anki-Delete`, or delete the Obsidian card |
 | Content alignment | When positions change inside a block, the original note is recovered by content |
@@ -446,6 +448,23 @@ A: But it is still kept in Obsidian
 
 ### Sync Behavior & Safety Policies
 
+#### Bidirectional editing
+
+Run **Bidirectionally sync current note** or **Bidirectionally sync entire Vault**. The plugin first pulls Anki-side field edits into the linked Markdown cards, then pushes Obsidian-side edits to Anki. Ordinary sync and auto sync remain one-way (Obsidian → Anki).
+
+Each card uses its last local and remote content snapshots for a three-way decision:
+
+| Changes since the last sync | Behavior |
+| --- | --- |
+| Anki only | Convert the Anki fields back to Markdown and update the card body |
+| Obsidian only | Update the existing Anki note |
+| Both sides | Apply the configured conflict policy |
+| Neither | Leave the card unchanged |
+
+For manual bidirectional sync, the default policy opens a **conflict resolver** showing Obsidian and Anki versions side by side. The Markdown comparison is expanded automatically: red rows and inline marks show removed/old Obsidian content, green shows added/new Anki content, and line numbers preserve context. Then choose a version per card or use the bulk buttons. Click **Apply selections** to pull selected Anki versions and push selected Obsidian versions. Unselected cards—and all cards if you cancel—remain conflicted and protected from automatic one-way pushes. You can instead configure **Obsidian wins** or **Anki wins** for automatic resolution. Only cards already linked by an `Anki-ID` are pulled; standalone Anki notes are not imported automatically. Decks, tags, and note types remain controlled by Obsidian settings/frontmatter.
+
+Reverse sync supports Q/A, QC/AC, QS/QM, cloze, and IO masks/answers. New Anki-only media is not downloaded into the Vault; replacing an IO card's local image in Anki is therefore reported as a conflict rather than silently losing the original embed.
+
 #### After a card is removed from Markdown
 
 | Setting | Behavior |
@@ -491,7 +510,8 @@ Sync stops before writing when any of the following occurs:
 | Standard Q&A note type | `Obsidian Q&A` | Q/A card model |
 | Image occlusion note type | `Obsidian Image Occlusion` | IO card model |
 | Choice note type | `Obsidian Choice` | QS/QM card model |
-| Auto sync | On | Sync automatically after saving |
+| Auto sync | On | One-way sync to Anki after saving |
+| Bidirectional conflict policy | Manual resolution | Side-by-side resolver / Obsidian wins / Anki wins when both sides changed |
 | Auto sync delay | `1500` ms | Avoid frequent writes |
 | After card removed from Markdown | Pause | Pause / keep / permanent delete |
 | After note deleted in Anki | Keep & mark | Keep / delete the Obsidian card |
@@ -501,19 +521,22 @@ Sync stops before writing when any of the following occurs:
 | Ignore paths list | Empty | Nothing ignored when empty |
 | Only paths list | Empty | Nothing matched when empty |
 
-The top of the settings page shows the last sync and connection status, and offers **Test connection** and **Sync entire Vault** buttons; the status refreshes immediately after each click.
+The top of the settings page shows the last sync and connection status, and offers **Test connection**, **Sync entire Vault**, and **Bidirectionally sync entire Vault** buttons; the status refreshes immediately after each click.
 
 ### Commands
 
 | Command | Details |
 | --- | --- |
-| **Sync current note to Anki** | Sync the current Markdown note |
+| **Open Anki Sync sidebar** | Open the plugin's right-sidebar control panel |
+| **Sync current note to Anki** | One-way sync of the current Markdown note |
+| **Bidirectionally sync current note** | Pull linked Anki edits, then push Obsidian edits |
 | **Preview Anki sync of current note** | Read-only preview of added, updated, unchanged, and removed cards with per-card content |
 | **Add or edit image occlusion card** | Open the IO editor |
-| **Sync entire Vault to Anki** | Sync all notes according to path filtering |
+| **Sync entire Vault to Anki** | One-way sync of all notes according to path filtering |
+| **Bidirectionally sync entire Vault** | Bidirectional sync of all notes according to path filtering |
 | **Test AnkiConnect connection** | Check whether AnkiConnect is available |
 
-There is also a **Sync entire Vault to Anki** button in the left ribbon.
+The **refresh-cw** icon in the left ribbon opens the **Anki Sync** sidebar. It provides current-note and whole-Vault buttons for both one-way and bidirectional sync, a connection test, the active stage, current file, progress bar, and last sync summary.
 
 ### Path Filtering
 
@@ -546,12 +569,14 @@ Snippets/*
 
 ### Sync Status
 
-The top-right Notice and the bottom-right status bar show the same set of statistics:
+During synchronization, the bottom status bar shows the direction, current stage (`Connecting`, `Pulling Anki`, `Waiting for conflict resolution`, or `Pushing Obsidian`), and whole-Vault `completed/total` counts. Click it to open the sidebar. The sidebar shows the same live progress with the current file and a progress bar; completion Notices provide the detailed totals below:
 
 | Field | Meaning |
 | --- | --- |
 | Added | Newly created Anki notes |
-| Updated | Notes whose fields, deck, or tags changed |
+| Obsidian → Anki | Notes whose fields, deck, or tags changed |
+| Anki → Obsidian | Card bodies updated from Anki during bidirectional sync |
+| Conflicts | Cards left untouched because both sides changed |
 | Unchanged | Notes that need no write |
 | Paused | Cards paused because the card was removed from Markdown |
 | Pending delete | Notes awaiting manual confirmation for permanent deletion |
@@ -614,7 +639,7 @@ This marker is intentionally kept. Delete that line and re-sync; the plugin trea
 
 #### Can I edit Obsidian back from Anki?
 
-No. Obsidian is the content source; after editing fields in Anki, the next sync overwrites with Obsidian as the source of truth. The plugin only detects **deletion** of Anki notes and handles it per your settings.
+Yes. Edit a linked card's fields in Anki, then run a **bidirectional sync** command. Anki-only edits are converted back to Markdown. If both sides changed, a side-by-side resolver lets you choose which version to keep; unselected cards remain protected. Ordinary manual one-way sync still overwrites Anki fields from Obsidian.
 
 ### How It Works
 
@@ -624,6 +649,7 @@ No. Obsidian is the content source; after editing fields in Anki, the next sync 
 4. Re-align shifted Anki-IDs inside a block using content signatures.
 5. Add, update, or handle removed notes.
 6. Write the note IDs back below `Anki_END` and update local sync records.
+7. During bidirectional sync, compare both content snapshots first, pull Anki-only edits into card bodies, and skip unresolved conflicts before the push phase.
 
 Anki-IDs are stored in the plugin data; no tracking tags are written to Anki. Decks, tags, and field styling are all maintained by the plugin.
 
@@ -634,7 +660,7 @@ git clone https://github.com/Xrebirth/obsidian-anki-cloze-sync.git
 cd obsidian-anki-cloze-sync
 npm install
 
-npm test          # 87 tests
+npm test          # 110 tests
 npm run lint      # ESLint
 npm run build     # type check + production build
 npm run dev       # esbuild watch
@@ -649,12 +675,15 @@ npm run preview:cards
 src/
   main.ts                 plugin lifecycle, commands, sync flow
   parser.ts               block & card-type parsing, Anki-ID writing
+  bidirectional.ts        three-way decisions & reverse Markdown updates
+  sidebar-view.ts         sidebar controls & live progress display
+  text-diff.ts            line & inline conflict highlighting
   diagnostics.ts          pre-sync safety diagnostics
   anki-connect.ts         AnkiConnect API client
   media.ts                media import & HTML rewriting
   settings.ts             settings page
   image-occlusion*.ts     image occlusion editor & card builder
-tests/                    parser, diagnostics, media, sync-utils tests
+tests/                    parser, bidirectional, diagnostics, media, sync-utils tests
 ```
 
 It is recommended to use a test Vault during development so plugin errors never affect your main note collection.
@@ -1140,6 +1169,23 @@ A: 但题目仍保留在 Obsidian
 
 ### 同步行为与安全策略
 
+#### 双向编辑
+
+执行 **双向同步当前笔记** 或 **双向同步整个 Vault**。插件会先把 Anki 字段修改拉取到已关联的 Markdown 题目，再把 Obsidian 修改推送到 Anki。普通同步与自动同步仍保持 Obsidian → Anki 单向同步。
+
+每张卡片根据上次同步记录的本地与远端内容签名进行三方判断：
+
+| 自上次同步后的变化 | 行为 |
+| --- | --- |
+| 仅 Anki 修改 | 把 Anki 字段转换回 Markdown，只更新卡片正文 |
+| 仅 Obsidian 修改 | 更新原有 Anki note |
+| 双方均修改 | 按设置的冲突策略处理 |
+| 双方均未修改 | 保持不变 |
+
+手动双向同步检测到冲突时，默认弹出 **冲突解决界面**，并排显示 Obsidian 与 Anki 版本。Markdown 对比会自动展开：红色行与行内标记表示 Obsidian 删除/旧内容，绿色表示 Anki 新增/新内容，并显示行号保留上下文。然后逐张选择要保留的版本，或使用批量按钮。点击 **应用选择** 后，所选 Anki 版本会写回 Obsidian，所选 Obsidian 版本会推送到 Anki。未选择的卡片，以及取消界面时的全部卡片，会继续保持冲突，并受到自动单向同步保护。也可在设置中固定 **以 Obsidian 为准** 或 **以 Anki 为准** 自动处理。反向同步只处理已有 `Anki-ID` 的卡片，不会自动导入孤立的 Anki notes；牌组、标签和笔记类型仍由 Obsidian 设置与 Frontmatter 控制。
+
+反向同步支持 Q/A、QC/AC、QS/QM、Cloze，以及 IO 的遮罩与答案。Anki 中新增的本机媒体不会自动下载到 Vault；因此在 Anki 中替换 IO 卡片的本机图片会报告冲突，而不会丢弃原来的 Obsidian 图片嵌入。
+
 #### 卡片从 Markdown 移除后
 
 | 设置 | 行为 |
@@ -1185,7 +1231,8 @@ A: 但题目仍保留在 Obsidian
 | 标准问答笔记类型 | `Obsidian Q&A` | Q/A 卡片模型 |
 | 图像遮挡笔记类型 | `Obsidian Image Occlusion` | IO 卡片模型 |
 | 选择题笔记类型 | `Obsidian Choice` | QS/QM 卡片模型 |
-| 自动同步 | 开启 | 保存笔记后自动同步 |
+| 自动同步 | 开启 | 保存笔记后自动单向同步到 Anki |
+| 双向同步冲突策略 | 手动解决 | 双方均修改时显示并排解决界面 / 以 Obsidian 为准 / 以 Anki 为准 |
 | 自动同步延迟 | `1500` 毫秒 | 避免频繁写入 |
 | 卡片从 Markdown 移除后 | 暂停 | 暂停 / 保留 / 永久删除 |
 | Anki 中删除 note 后 | 保留题目并标记 | 保留 / 删除 Obsidian 题目 |
@@ -1195,19 +1242,22 @@ A: 但题目仍保留在 Obsidian
 | 忽略路径列表 | 空 | 为空时不忽略任何笔记 |
 | 仅检测路径列表 | 空 | 为空时不匹配任何笔记 |
 
-设置页顶部显示上次同步与连接状态，并提供 **测试连接**、**同步整个 Vault** 按钮；状态会在点击后立即更新。
+设置页顶部显示上次同步与连接状态，并提供 **测试连接**、**同步整个 Vault**、**双向同步整个 Vault** 按钮；状态会在点击后立即更新。
 
 ### 命令
 
 | 命令 | 说明 |
 | --- | --- |
-| **同步当前笔记到 Anki** | 同步当前 Markdown 笔记 |
+| **打开 Anki 同步侧边栏** | 打开插件的右侧边栏控制面板 |
+| **同步当前笔记到 Anki** | 单向同步当前 Markdown 笔记到 Anki |
+| **双向同步当前笔记** | 先拉取已关联卡片的 Anki 修改，再推送 Obsidian 修改 |
 | **预览当前笔记的 Anki 同步** | 只读预览新增、更新、不变、移除及逐卡内容 |
 | **新增或编辑图像遮挡卡片** | 打开 IO 编辑器 |
-| **同步整个 Vault 到 Anki** | 按路径筛选同步全部笔记 |
+| **同步整个 Vault 到 Anki** | 按路径筛选单向同步全部笔记 |
+| **双向同步整个 Vault** | 按路径筛选双向同步全部笔记 |
 | **测试 AnkiConnect 连接** | 检查 AnkiConnect 是否可用 |
 
-左侧功能区也有一个 **同步整个 Vault 到 Anki** 按钮。
+点击左侧功能区的 **refresh-cw** 图标可打开 **Anki 同步** 侧边栏。面板提供当前笔记与整库的单向/双向同步按钮、连接测试、当前阶段、当前文件、进度条和最近同步摘要。
 
 ### 路径筛选
 
@@ -1240,12 +1290,14 @@ Snippets/*
 
 ### 同步状态
 
-右上角 Notice 与右下角状态栏显示同一组统计：
+同步期间，底部状态栏会显示方向、当前阶段（连接 Anki、拉取 Anki、等待冲突处理、推送 Obsidian）以及整库 `已完成/总数` 文件进度；点击状态栏可打开侧边栏。侧边栏同步显示当前文件与进度条，完成后的 Notice 提供以下详细统计：
 
 | 字段 | 含义 |
 | --- | --- |
 | 新增 | 新建的 Anki notes |
-| 更新 | 字段、牌组或标签发生变化的 notes |
+| Obsidian → Anki | 字段、牌组或标签发生变化的 notes |
+| Anki → Obsidian | 双向同步时从 Anki 更新的卡片正文数 |
+| 冲突 | 双方均修改且按策略保留原状的卡片数 |
 | 不变 | 无需写入的 notes |
 | 暂停 | 因卡片从 Markdown 移除而暂停的 cards |
 | 待删除 | 等待手动确认永久删除的 notes |
@@ -1308,7 +1360,7 @@ AnkiConnect 拒绝在模型被编辑器占用时更新模板。关闭 Anki 的�
 
 #### 能否从 Anki 反向修改 Obsidian？
 
-不能。Obsidian 是内容源；在 Anki 中修改字段后，下次同步会以 Obsidian 为准覆盖。插件只检测 Anki note 的**删除**，并按设置处理。
+可以。在 Anki 中修改已关联卡片的字段后，执行 **双向同步** 命令，Anki 单侧修改会转换回 Markdown。若双方同时修改，会弹出并排冲突解决界面供你选择保留哪个版本；未选择的卡片会继续受到保护。手动普通单向同步仍会以 Obsidian 为准覆盖 Anki 字段。
 
 ### 工作原理
 
@@ -1318,6 +1370,7 @@ AnkiConnect 拒绝在模型被编辑器占用时更新模板。关闭 Anki 的�
 4. 使用内容签名重新对齐区块内位置变化的 Anki-ID。
 5. 新增、更新或处理移除的 notes。
 6. 把 note ID 写回 `Anki_END` 下方，更新本地同步记录。
+7. 双向同步会先比较本地与远端内容快照，把 Anki 单侧修改写入卡片正文，并在推送前排除未解决的冲突卡片。
 
 Anki-ID 记录在插件数据中，Anki 侧不写追踪标签。牌组、标签、字段模板都由插件统一维护。
 
@@ -1328,7 +1381,7 @@ git clone https://github.com/Xrebirth/obsidian-anki-cloze-sync.git
 cd obsidian-anki-cloze-sync
 npm install
 
-npm test          # 87 项测试
+npm test          # 110 项测试
 npm run lint      # ESLint
 npm run build     # 类型检查 + 生产构建
 npm run dev       # esbuild watch
@@ -1343,12 +1396,15 @@ npm run preview:cards
 src/
   main.ts                 插件生命周期、命令、同步流程
   parser.ts               区块与题型解析、Anki-ID 写入
+  bidirectional.ts        三方同步决策与反向 Markdown 更新
+  sidebar-view.ts         侧边栏控制与实时进度显示
+  text-diff.ts            冲突行级与行内高亮
   diagnostics.ts          同步前安全诊断
   anki-connect.ts         AnkiConnect API 客户端
   media.ts                媒体导入与 HTML 重写
   settings.ts             设置页
   image-occlusion*.ts     图像遮挡编辑器与卡片构建
-tests/                    解析、诊断、媒体、同步工具测试
+tests/                    解析、双向同步、诊断、媒体、同步工具测试
 ```
 
 开发时建议使用测试 Vault，避免插件错误影响主要笔记库。

@@ -104,6 +104,25 @@ export class AnkiSyncSettingTab extends PluginSettingTab {
                     refresh();
                   }
                 });
+            })
+            .addButton((button) => {
+              button
+                .setButtonText("双向同步整个 Vault")
+                .setTooltip("先拉取 Anki 修改，再推送 Obsidian 修改")
+                .onClick(async () => {
+                  this.plugin.lastSyncSummary = "正在双向同步整个 Vault…";
+                  refresh();
+                  button.setDisabled(true).setButtonText("同步中…");
+                  try {
+                    await this.plugin.syncVault(true);
+                  } catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    this.plugin.lastSyncSummary = `双向同步失败：${message}`;
+                  } finally {
+                    button.setDisabled(false).setButtonText("双向同步整个 Vault");
+                    refresh();
+                  }
+                });
             });
         }
       },
@@ -202,13 +221,30 @@ export class AnkiSyncSettingTab extends PluginSettingTab {
       this.section("同步行为"),
       {
         name: "自动同步",
-        desc: "Markdown 文件保存后，自动同步其中的填空、问答、选择题与图像遮挡卡。",
+        desc: "Markdown 文件保存后，自动单向同步到 Anki。Anki 中的修改请通过“双向同步”命令拉取，避免编辑过程中覆盖本地内容。",
         render: (setting: Setting) => {
           setting.addToggle((toggle) =>
             toggle.setValue(this.plugin.settings.autoSync).onChange(async (value) => {
               this.plugin.settings.autoSync = value;
               await this.plugin.saveSettings();
             })
+          );
+        }
+      },
+      {
+        name: "双向同步冲突策略",
+        desc: "同一张卡片在双方都被修改时，默认弹出冲突解决界面，可并排预览并逐张选择保留 Obsidian 或 Anki 版本；未选择的卡片继续保留冲突。也可固定让一侧覆盖另一侧。",
+        render: (setting: Setting) => {
+          setting.addDropdown((dropdown) =>
+            dropdown
+              .addOption("skip", "手动解决；未选择则跳过（建议）")
+              .addOption("obsidian", "以 Obsidian 为准")
+              .addOption("anki", "以 Anki 为准")
+              .setValue(this.plugin.settings.bidirectionalConflictPolicy)
+              .onChange(async (value) => {
+                this.plugin.settings.bidirectionalConflictPolicy = value as "skip" | "obsidian" | "anki";
+                await this.plugin.saveSettings();
+              })
           );
         }
       },
