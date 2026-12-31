@@ -1,4 +1,5 @@
-import { ItemView, type WorkspaceLeaf } from "obsidian";
+import { ItemView, Notice, type WorkspaceLeaf } from "obsidian";
+import { openAddCardModal } from "./add-card-modal";
 import type AnkiFlashcardSyncPlugin from "./main";
 
 export const ANKI_SYNC_SIDEBAR_VIEW_TYPE = "anki-flashcard-sync-sidebar";
@@ -68,6 +69,18 @@ export class AnkiSyncSidebarView extends ItemView {
     }
 
     const actions = contentEl.createDiv({ cls: "anki-sync-sidebar-actions" });
+    const addCardButton = actions.createEl("button", {
+      text: "添加 Anki 卡片",
+      cls: "mod-cta"
+    });
+    addCardButton.addEventListener("click", () => {
+      const editor = this.plugin.app.workspace.activeEditor?.editor;
+      if (!editor) {
+        new Notice("请先打开一个 Markdown 笔记。");
+        return;
+      }
+      openAddCardModal(this.plugin.app, editor);
+    });
     this.addSyncButton(actions, "双向同步当前笔记", true, progress.active, () =>
       this.plugin.syncBidirectionalActiveFile()
     );

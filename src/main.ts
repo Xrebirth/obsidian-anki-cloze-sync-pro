@@ -33,6 +33,7 @@ import {
 } from "./ignore";
 import { protectLatexForAnki } from "./latex";
 import { openImageOcclusionCreator } from "./image-occlusion";
+import { openAddCardModal } from "./add-card-modal";
 import { extractEmbeddedLinks, rewriteEmbeddedMediaForAnki } from "./media";
 import {
   chooseConflictResolutions,
@@ -140,7 +141,6 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
   private vaultSyncPromise?: Promise<void>;
   private saveChain: Promise<void> = Promise.resolve();
   private pathFilterSignature = "";
-  private statusBarItem?: HTMLElement;
   private syncProgress: SyncProgressSnapshot = {
     active: false,
     direction: "bidirectional",
@@ -158,17 +158,14 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       ANKI_SYNC_SIDEBAR_VIEW_TYPE,
       (leaf) => new AnkiSyncSidebarView(leaf, this)
     );
-    this.statusBarItem = this.addStatusBarItem();
-    this.statusBarItem.addClass("anki-sync-status-bar");
-    this.statusBarItem.addEventListener("click", () => void this.activateSidebar());
     this.updateSyncProgress({});
     void this.ensureIdIndex();
     this.app.workspace.onLayoutReady(() => {
       void this.reconcileRegistryPaths();
     });
 
-    this.addRibbonIcon("refresh-cw", "打开 Anki 同步面板", () => {
-      void this.activateSidebar();
+    this.addRibbonIcon("refresh-cw", "同步整个 Vault 到 Anki", () => {
+      void this.syncVault();
     });
 
     this.addCommand({
@@ -214,6 +211,12 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
       id: "create-image-occlusion-card",
       name: "新增或编辑图像遮挡卡片",
       editorCallback: (editor) => openImageOcclusionCreator(this.app, editor)
+    });
+
+    this.addCommand({
+      id: "add-anki-card",
+      name: "添加 Anki 卡片",
+      editorCallback: (editor) => openAddCardModal(this.app, editor)
     });
 
     this.addCommand({
@@ -367,16 +370,6 @@ export default class AnkiFlashcardSyncPlugin extends Plugin {
 
   private updateSyncProgress(patch: Partial<SyncProgressSnapshot>): void {
     this.syncProgress = { ...this.syncProgress, ...patch };
-    const { active, direction, stage, currentFile, completed, total } = this.syncProgress;
-    const count = total > 0 ? ` ${completed}/${total}` : "";
-    const label = active
-      ? `Anki ${direction === "bidirectional" ? "双向" : "单向"} ${stage}${count}`
-      : `Anki ${stage}${count}`;
-    this.statusBarItem?.setText(label);
-    this.statusBarItem?.setAttr(
-      "aria-label",
-      [currentFile, this.lastSyncSummary].filter(Boolean).join("\n")
-    );
     for (const listener of this.progressListeners) listener();
   }
 

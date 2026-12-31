@@ -1,6 +1,6 @@
 {
   "name": "obsidian-anki-cloze-sync-pro",
-  "version": "1.7.1",
+  "version": "1.8.0",
   "description": "Anki Flashcard Sync Pro: bidirectionally sync Obsidian cloze, Q/A, choice, code practice, and image occlusion flashcards with Anki through AnkiConnect, with conflict detection.",
   "main": "main.js",
   "type": "module",

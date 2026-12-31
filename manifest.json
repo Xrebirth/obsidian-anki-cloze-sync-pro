@@ -1,10 +1,10 @@
 {
   "id": "anki-cloze-sync-pro",
   "name": "Anki Flashcard Sync Pro",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "minAppVersion": "1.5.7",
   "authorUrl": "https://github.com/Xrebirth",
-  "description": "Syncs Q&A, code, MCQ, image occlusion, and cloze cards between Markdown blocks and Anki via AnkiConnect, with note-ID linking, incremental updates, and conflict detection.",
+  "description": "Bidirectionally sync Q&A, code, MCQ, image occlusion, and cloze cards between Markdown blocks and Anki via AnkiConnect, with note-ID linking, incremental updates, conflict detection, and a GUI for adding cards.",
   "author": "Xrebirth",
   "isDesktopOnly": true
 }

@@ -72,7 +72,7 @@
 | Precise linking | Uses only the Anki note ID; no plugin tags |
 | Incremental sync | Compares Anki fields; unchanged cards are not rewritten |
 | Bidirectional sync | Pull Anki-side edits into Markdown, then push local edits, with three-way conflict detection and an interactive resolver |
-| Sidebar & progress | Dedicated ribbon/sidebar panel plus live status-bar stages and whole-Vault file counts |
+| Sidebar & progress | Dedicated sidebar panel with live progress stages and whole-Vault file counts |
 | Deletion protection | Keep / pause / permanent delete; automatic sync never silently hard-deletes |
 | Anki-side deletion detection | When an Anki note is deleted, keep the card and mark `Anki-Delete`, or delete the Obsidian card |
 | Content alignment | When positions change inside a block, the original note is recovered by content |
@@ -531,12 +531,13 @@ The top of the settings page shows the last sync and connection status, and offe
 | **Sync current note to Anki** | One-way sync of the current Markdown note |
 | **Bidirectionally sync current note** | Pull linked Anki edits, then push Obsidian edits |
 | **Preview Anki sync of current note** | Read-only preview of added, updated, unchanged, and removed cards with per-card content |
+| **Add Anki card** | Open a GUI to create and insert a cloze, Q&A, code, or MCQ card |
 | **Add or edit image occlusion card** | Open the IO editor |
 | **Sync entire Vault to Anki** | One-way sync of all notes according to path filtering |
 | **Bidirectionally sync entire Vault** | Bidirectional sync of all notes according to path filtering |
 | **Test AnkiConnect connection** | Check whether AnkiConnect is available |
 
-The **refresh-cw** icon in the left ribbon opens the **Anki Sync** sidebar. It provides current-note and whole-Vault buttons for both one-way and bidirectional sync, a connection test, the active stage, current file, progress bar, and last sync summary.
+The **refresh-cw** icon in the left ribbon runs a one-way **Sync entire Vault to Anki**. Use the **Open Anki Sync sidebar** command to open the sidebar, which provides current-note and whole-Vault buttons for both one-way and bidirectional sync, a connection test, the active stage, current file, progress bar, and last sync summary.
 
 ### Path Filtering
 
@@ -569,7 +570,7 @@ Snippets/*
 
 ### Sync Status
 
-During synchronization, the bottom status bar shows the direction, current stage (`Connecting`, `Pulling Anki`, `Waiting for conflict resolution`, or `Pushing Obsidian`), and whole-Vault `completed/total` counts. Click it to open the sidebar. The sidebar shows the same live progress with the current file and a progress bar; completion Notices provide the detailed totals below:
+During synchronization, the sidebar shows the direction, current stage (`Connecting`, `Pulling Anki`, `Waiting for conflict resolution`, or `Pushing Obsidian`), current file, and whole-Vault `completed/total` counts with a progress bar. Completion Notices provide the detailed totals below:
 
 | Field | Meaning |
 | --- | --- |
@@ -1252,12 +1253,13 @@ A: 但题目仍保留在 Obsidian
 | **同步当前笔记到 Anki** | 单向同步当前 Markdown 笔记到 Anki |
 | **双向同步当前笔记** | 先拉取已关联卡片的 Anki 修改，再推送 Obsidian 修改 |
 | **预览当前笔记的 Anki 同步** | 只读预览新增、更新、不变、移除及逐卡内容 |
+| **添加 Anki 卡片** | 打开 GUI 界面，创建并插入填空、问答、代码或选择题卡片 |
 | **新增或编辑图像遮挡卡片** | 打开 IO 编辑器 |
 | **同步整个 Vault 到 Anki** | 按路径筛选单向同步全部笔记 |
 | **双向同步整个 Vault** | 按路径筛选双向同步全部笔记 |
 | **测试 AnkiConnect 连接** | 检查 AnkiConnect 是否可用 |
 
-点击左侧功能区的 **refresh-cw** 图标可打开 **Anki 同步** 侧边栏。面板提供当前笔记与整库的单向/双向同步按钮、连接测试、当前阶段、当前文件、进度条和最近同步摘要。
+点击左侧功能区的 **refresh-cw** 图标会直接执行 **同步整个 Vault 到 Anki**。使用命令「打开 Anki 同步侧边栏」可打开侧边栏，面板提供当前笔记与整库的单向/双向同步按钮、连接测试、当前阶段、当前文件、进度条和最近同步摘要。
 
 ### 路径筛选
 
@@ -1290,7 +1292,7 @@ Snippets/*
 
 ### 同步状态
 
-同步期间，底部状态栏会显示方向、当前阶段（连接 Anki、拉取 Anki、等待冲突处理、推送 Obsidian）以及整库 `已完成/总数` 文件进度；点击状态栏可打开侧边栏。侧边栏同步显示当前文件与进度条，完成后的 Notice 提供以下详细统计：
+同步期间，侧边栏会显示方向、当前阶段（连接 Anki、拉取 Anki、等待冲突处理、推送 Obsidian）、当前文件以及整库 `已完成/总数` 文件进度与进度条；完成后的 Notice 提供以下详细统计：
 
 | 字段 | 含义 |
 | --- | --- |
